@@ -6,6 +6,9 @@
 
 #include <inttypes.h>
 
+#include <algorithm>
+
+#include "hsm_format/schedule_variants.hpp"
 #include "intel_npu/common/itt.hpp"
 #include "intel_npu/compat_string_parser.hpp"
 #include "intel_npu/utils/tensor_decryption.hpp"
@@ -52,11 +55,21 @@ ELFMainScheduleSection::ELFMainScheduleSection(
       m_logger("ELFMainScheduleSection", Logger::global().level()) {}
 
 std::vector<std::shared_ptr<CREToken>> ELFMainScheduleSection::get_cre_tokens(
-    const std::unordered_map<SectionID, std::shared_ptr<ISection>>&
-    /*all_registered_sections*/) const {
+    const std::unordered_map<SectionID, std::shared_ptr<ISection>>& all_registered_sections) const {
     OPENVINO_ASSERT(get_id().has_value());
-    m_logger.debug("Returned ELF_MAIN_SCHEDULE_%u for CRE registration", get_id().value().get_value());
-    return {std::make_shared<SectionType>(get_type()), std::make_shared<SectionID>(get_id().value())};
+
+    const std::vector<ScheduleVariant> variants = collect_schedule_variants(all_registered_sections);
+    if (variants.size() < 2) {
+        m_logger.debug("Returned ELF_MAIN_SCHEDULE_%u for CRE registration", get_id().value().get_value());
+        return {std::make_shared<SectionType>(get_type()), std::make_shared<SectionID>(get_id().value())};
+    }
+
+    // The schedule variants are related by a single subexpression, written by the first variant
+    if (variants.front().main_schedule_id != get_id().value()) {
+        return {};
+    }
+    m_logger.debug("Returned the %zu schedule variants for CRE registration", variants.size());
+    return build_schedule_variants_subexpression(variants);
 }
 
 void ELFMainScheduleSection::encode(const ov::runtime::hsm::SectionSink& sink) const {
@@ -92,6 +105,11 @@ void ELFMainScheduleSection::set_graph(const std::shared_ptr<IGraph>& graph) {
     OPENVINO_ASSERT(graph, NULL_GRAPH_MESSAGE);
     OPENVINO_ASSERT(std::holds_alternative<ov::Tensor>(m_graph_or_schedule), INVALID_STATE_MESSAGE);
     m_graph_or_schedule = graph;
+}
+
+std::shared_ptr<IGraph> ELFMainScheduleSection::get_graph() const {
+    const auto* graph = std::get_if<std::shared_ptr<IGraph>>(&m_graph_or_schedule);
+    return graph != nullptr ? *graph : nullptr;
 }
 
 void ELFMainScheduleSection::set_encryption_callback(
@@ -177,8 +195,18 @@ ELFInitSchedulesSection::ELFInitSchedulesSection(
       m_logger("ELFInitSchedulesSection", Logger::global().level()) {}
 
 std::vector<std::shared_ptr<CREToken>> ELFInitSchedulesSection::get_cre_tokens(
-    const std::unordered_map<SectionID, std::shared_ptr<ISection>>&
-    /*all_registered_sections*/) const {
+    const std::unordered_map<SectionID, std::shared_ptr<ISection>>& all_registered_sections) const {
+    const std::vector<ScheduleVariant> variants = collect_schedule_variants(all_registered_sections);
+    if (variants.size() > 1 && get_id().has_value()) {
+        const bool part_of_variant = std::any_of(variants.begin(), variants.end(), [this](const auto& variant) {
+            return variant.init_schedules_id == get_id();
+        });
+        if (part_of_variant) {
+            // Already part of the subexpression relating the schedule variants, written by the main schedules
+            return {};
+        }
+    }
+
     m_logger.debug("Returned the ELF_INIT_SCHEDULES section type for CRE registration");
     return {std::make_shared<SectionType>(get_type())};
 }
@@ -236,6 +264,11 @@ void ELFInitSchedulesSection::set_graph(const std::shared_ptr<IGraph>& weightles
     OPENVINO_ASSERT(weightless_graph->get_kind() == GraphKind::Weightless);
     OPENVINO_ASSERT(std::holds_alternative<std::vector<ov::Tensor>>(m_graph_or_schedules), INVALID_STATE_MESSAGE);
     m_graph_or_schedules = weightless_graph;
+}
+
+std::shared_ptr<IGraph> ELFInitSchedulesSection::get_graph() const {
+    const auto* weightless_graph = std::get_if<std::shared_ptr<IGraph>>(&m_graph_or_schedules);
+    return weightless_graph != nullptr ? *weightless_graph : nullptr;
 }
 
 void ELFInitSchedulesSection::set_encryption_callback(

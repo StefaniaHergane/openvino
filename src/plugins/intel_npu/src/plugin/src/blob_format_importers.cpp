@@ -14,6 +14,7 @@
 #include "hsm_format/isection.hpp"
 #include "hsm_format/read_write.hpp"
 #include "hsm_format/runtime_requirements.hpp"
+#include "hsm_format/schedule_variants.hpp"
 #include "intel_npu/common/itt.hpp"
 #include "intel_npu/common/parser_factory.hpp"
 #include "intel_npu/config/options.hpp"
@@ -488,6 +489,7 @@ public:
                 "requirements will be provided upon querying the compiled model property or exporting the model");
         }
 
+        select_schedule_variant();
         verify_valid_sections();
     }
 
@@ -550,9 +552,65 @@ private:
     }
 
     /**
+     * @brief If the compiled model holds several variants of its schedules (e.g. one per device variant of the platform
+     * it was compiled for), picks the one to import and drops the sections of the others.
+     * @details The variants are found within the CRE, in order of preference. The preferred variant evaluated as
+     * supported while parsing the blob is imported, see @ref pick_schedule_variant. Afterwards, the compiled model
+     * looks the same as if it had been compiled for the device it is imported on: exporting it again writes the
+     * picked variant only.
+     * @throws ov::Exception if none of the variants can be imported.
+     */
+    void select_schedule_variant() {
+        if (!m_runtime_requirements.has_value()) {
+            // Without the CRE, the variants cannot be told apart. Several schedules are rejected later on.
+            return;
+        }
+
+        const std::vector<ScheduleVariant> variants = find_schedule_variants(m_runtime_requirements->get_cre());
+        if (variants.size() < 2) {
+            return;
+        }
+
+        const std::optional<RuntimeRequirementsEvaluationResult>& evaluation_result =
+            m_runtime_requirements->get_evaluation_result();
+        OPENVINO_ASSERT(evaluation_result.has_value(), "The runtime requirements of the compiled model were not evaluated");
+
+        const std::optional<size_t> picked = pick_schedule_variant(variants, *evaluation_result, m_hsm_sections_registry);
+        OPENVINO_ASSERT(picked.has_value(),
+                        "None of the ",
+                        variants.size(),
+                        " schedule variants of the compiled model can be imported");
+
+        const SectionID& main_schedule_id = variants.at(*picked).main_schedule_id;
+        const std::map<SectionID, std::string> sections_requirements =
+            m_runtime_requirements->get_sections_requirements();
+        const std::string requirements =
+            sections_requirements.contains(main_schedule_id) ? sections_requirements.at(main_schedule_id) : "";
+        const auto main_schedule_evaluation = evaluation_result->instance_evaluations.find(main_schedule_id);
+        if (main_schedule_evaluation != evaluation_result->instance_evaluations.end() &&
+            main_schedule_evaluation->second == ov::CompatibilityCheck::SUPPORTED) {
+            m_logger.info("Importing schedule variant %zu/%zu, the preferred one supported by the device: %s %s",
+                          *picked + 1,
+                          variants.size(),
+                          section_type_and_id_to_string(SectionTypeCode::ELF_MAIN_SCHEDULE, main_schedule_id).c_str(),
+                          requirements.c_str());
+        } else {
+            m_logger.warning("Could not determine which schedule variant the device supports. Importing schedule "
+                             "variant %zu/%zu, the preferred one: %s %s",
+                             *picked + 1,
+                             variants.size(),
+                             section_type_and_id_to_string(SectionTypeCode::ELF_MAIN_SCHEDULE, main_schedule_id).c_str(),
+                             requirements.c_str());
+        }
+
+        keep_schedule_variant(m_hsm_sections_registry, variants, *picked);
+    }
+
+    /**
      * @brief Checks if the type and count of sections are aligned with the expectations of the format.
      * @details Expectations:
-     *   * The compiled model doesn't contain more than one section of any type
+     *   * The compiled model doesn't contain more than one section of any type, once a single schedule variant has
+     * been kept (see @ref select_schedule_variant)
      *   * Either an @ref ELFMainScheduleSection (with or without init schedules) or a @ref DynamicScheduleSection
      * (without any init schedule) exists
      */
@@ -694,13 +752,17 @@ private:
         }
 
         // Look for the runtime requirements of the ELF main/dynamic schedule. The checks performed previously
-        // should already guarantee that only one instance of these section types exists
+        // should already guarantee that only one instance of these section types exists within the registry. The
+        // runtime requirements may still describe more schedules - the variants that have not been picked.
         const std::map<SectionID, std::string> sections_requirements =
             m_runtime_requirements->get_sections_requirements();
         const std::unordered_map<SectionID, SectionType> section_id_to_type_mapping =
             m_runtime_requirements->get_section_id_to_type_mapping();
 
         for (const auto& [section_id, section_requirements] : sections_requirements) {
+            if (m_hsm_sections_registry.retrieve_section(section_id) == nullptr) {
+                continue;
+            }
             if (section_id_to_type_mapping.at(section_id) == SectionType(SectionTypeCode::ELF_MAIN_SCHEDULE) ||
                 section_id_to_type_mapping.at(section_id) == SectionType(SectionTypeCode::DYNAMIC_SCHEDULE)) {
                 // Strip the "[]" if applicable

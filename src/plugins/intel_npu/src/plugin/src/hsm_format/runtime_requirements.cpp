@@ -110,7 +110,13 @@ RuntimeRequirementsEvaluationResult RuntimeRequirements::check_compatibility(
     OPENVINO_ASSERT(!type_evaluators.contains(SectionTypeCode::UNKNOWN) &&
                     !instance_evaluators.contains(SectionTypeCode::UNKNOWN));
 
-    return m_cre.check_compatibility(type_evaluators, build_single_section_instance_evaluators(instance_evaluators));
+    m_evaluation_result =
+        m_cre.check_compatibility(type_evaluators, build_single_section_instance_evaluators(instance_evaluators));
+    return m_evaluation_result.value();
+}
+
+const std::optional<RuntimeRequirementsEvaluationResult>& RuntimeRequirements::get_evaluation_result() const {
+    return m_evaluation_result;
 }
 
 RuntimeRequirementsSection::RuntimeRequirementsSection(const RuntimeRequirements& runtime_requirements)

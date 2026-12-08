@@ -41,7 +41,12 @@ public:
      * @details The plugin importer needs to know how to handle ELF schedules to properly work with the content of this
      * section. Each schedule has individual requirements that need to be interpreted by the compiler, thus the need to
      * add the id token as well.
-     * @return The section type and id as CRE tokens
+     *
+     * If several ELF main schedules are registered, they are variants of each other (e.g. one per device variant of
+     * the compilation target) and the compiled model needs only one of them. In that case, the main schedule with the
+     * lowest ID writes the subexpression relating all variants (see @ref build_schedule_variants_subexpression), and
+     * the others write nothing.
+     * @return The section type and id as CRE tokens, or the subexpression relating all schedule variants
      */
     std::vector<std::shared_ptr<CREToken>> get_cre_tokens(
         const std::unordered_map<SectionID, std::shared_ptr<ISection>>& all_registered_sections) const override;
@@ -60,6 +65,11 @@ public:
      * object.
      */
     void set_graph(const std::shared_ptr<IGraph>& graph);
+
+    /**
+     * @return The graph holding the schedule, or `nullptr` if the object holds the schedule as a tensor.
+     */
+    std::shared_ptr<IGraph> get_graph() const;
 
     /**
      * @brief Sets the encryption callback to be used once serialization via @ref encode is requested.
@@ -136,7 +146,11 @@ public:
      * @details The plugin importer needs to know how to handle ELF init schedules to properly work with the content of
      * this section. Unlike the main schedule, init schedules do not have individual requirements that need to go
      * through the compiler for validation.
-     * @return The section type as a CRE token
+     *
+     * If several ELF main schedules are registered, the init schedules belonging to one of them are part of the
+     * subexpression relating all schedule variants, written by the main schedules (see @ref
+     * build_schedule_variants_subexpression). In that case, this section writes nothing.
+     * @return The section type as a CRE token, or nothing if the section is part of a schedule variant
      */
     std::vector<std::shared_ptr<CREToken>> get_cre_tokens(
         const std::unordered_map<SectionID, std::shared_ptr<ISection>>& all_registered_sections) const override;
@@ -158,6 +172,11 @@ public:
      * object.
      */
     void set_graph(const std::shared_ptr<IGraph>& weightless_graph);
+
+    /**
+     * @return The weightless graph holding the schedules, or `nullptr` if the object holds the schedules as tensors.
+     */
+    std::shared_ptr<IGraph> get_graph() const;
 
     /**
      * @brief Sets the encryption callback to be used once serialization via @ref encode is requested.
