@@ -478,10 +478,10 @@ public:
                                const Config& config)
         : IBlobFormatImporter(original_model, backend, config, Logger("HSMFormatImporter", config.get<LOG_LEVEL>())),
           m_tensor_source(tensor_source) {
-        hsm::ReadResult read_result =
-            hsm::read_from(base_reader, get_section_readers(), {}, create_instance_evaluators(option_helper));
-        m_hsm_sections_registry = std::move(read_result.registry);
-        m_runtime_requirements = std::move(read_result.runtime_requirements);
+        const auto section_readers = get_section_readers();
+        hsm::RuntimeRequirementsReadResult runtime_requirements_read_result = hsm::read_runtime_requirements(
+            base_reader, section_readers, {}, create_instance_evaluators(option_helper));
+        m_runtime_requirements = std::move(runtime_requirements_read_result.runtime_requirements);
 
         if (!m_runtime_requirements.has_value()) {
             // This runtime requirements object contains more than the compiler requirements. But we need it only for
@@ -491,7 +491,20 @@ public:
                 "requirements will be provided upon querying the compiled model property or exporting the model");
         }
 
-        select_schedule_variant(read_result.evaluation_result);
+        // The schedule variant is picked before parsing the sections, so that the other variants are not decoded
+        const std::optional<PickedScheduleVariant> picked_variant =
+            select_schedule_variant(runtime_requirements_read_result);
+        m_hsm_sections_registry = hsm::read_sections(
+            base_reader,
+            section_readers,
+            runtime_requirements_read_result.evaluation_result,
+            picked_variant.has_value()
+                ? get_sections_of_other_schedule_variants(picked_variant->variants, picked_variant->index)
+                : std::unordered_set<SectionID>{});
+        if (picked_variant.has_value()) {
+            verify_schedule_variant(m_hsm_sections_registry, picked_variant->variants, picked_variant->index);
+        }
+
         verify_valid_sections();
     }
 
@@ -554,32 +567,45 @@ private:
     }
 
     /**
+     * @brief The schedule variant picked for import, among all variants of the compiled model.
+     */
+    struct PickedScheduleVariant {
+        std::vector<ScheduleVariant> variants;
+        size_t index;
+    };
+
+    /**
      * @brief If the compiled model holds several variants of its schedules (e.g. one per device variant of the platform
-     * it was compiled for), picks the one to import and drops the sections of the others.
+     * it was compiled for), picks the one to import.
      * @details The variants are found within the CRE, in order of preference. The preferred variant evaluated as
-     * supported while parsing the blob is imported, see @ref pick_schedule_variant. Afterwards, the compiled model
-     * looks the same as if it had been compiled for the device it is imported on: exporting it again writes the
-     * picked variant only.
-     * @param evaluation_result The evaluation of the runtime requirements performed while parsing the blob, see @ref
-     * hsm::ReadResult.
+     * supported is imported, see @ref pick_schedule_variant. Only the sections of the picked variant are parsed
+     * afterwards: the compiled model looks the same as if it had been compiled for the device it is imported on, and
+     * exporting it again writes the picked variant only.
+     * @param runtime_requirements_read_result The runtime requirements of the blob and their evaluation, see @ref
+     * hsm::read_runtime_requirements.
+     * @return The picked variant, or std::nullopt if the compiled model holds a single variant (or the variants cannot
+     * be told apart).
      * @throws ov::Exception if none of the variants can be imported.
      */
-    void select_schedule_variant(const std::optional<RuntimeRequirementsEvaluationResult>& evaluation_result) {
+    std::optional<PickedScheduleVariant> select_schedule_variant(
+        const hsm::RuntimeRequirementsReadResult& runtime_requirements_read_result) const {
         if (!m_runtime_requirements.has_value()) {
             // Without the CRE, the variants cannot be told apart. Several schedules are rejected later on.
-            return;
+            return std::nullopt;
         }
 
-        const std::vector<ScheduleVariant> variants = find_schedule_variants(m_runtime_requirements->get_cre());
+        std::vector<ScheduleVariant> variants = find_schedule_variants(m_runtime_requirements->get_cre());
         if (variants.size() < 2) {
-            return;
+            return std::nullopt;
         }
 
+        const std::optional<RuntimeRequirementsEvaluationResult>& evaluation_result =
+            runtime_requirements_read_result.evaluation_result;
         OPENVINO_ASSERT(evaluation_result.has_value(),
                         "The runtime requirements of the compiled model were not evaluated");
 
         const std::optional<size_t> picked =
-            pick_schedule_variant(variants, *evaluation_result, m_hsm_sections_registry);
+            pick_schedule_variant(variants, *evaluation_result, runtime_requirements_read_result.listed_section_ids);
         OPENVINO_ASSERT(picked.has_value(),
                         "None of the ",
                         variants.size(),
@@ -609,7 +635,7 @@ private:
                              requirements.c_str());
         }
 
-        keep_schedule_variant(m_hsm_sections_registry, variants, *picked);
+        return PickedScheduleVariant{std::move(variants), *picked};
     }
 
     /**

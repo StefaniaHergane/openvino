@@ -27,6 +27,16 @@ SectionID tag_reserved_bytes_to_section_id(const std::array<uint8_t, 4>& reserve
 }
 
 /**
+ * @return Whether the manifest entry describes a section handled by @ref intel_npu::hsm::read_sections: a common or
+ * NPU specific section, other than the runtime requirements.
+ */
+bool is_listed_section(const ov::runtime::hsm::ManifestEntry& manifest_entry) {
+    return (manifest_entry.device == ov::runtime::hsm::npu_device_id ||
+            manifest_entry.device == ov::runtime::hsm::any_device_id) &&
+           manifest_entry.tag.id() != static_cast<uint32_t>(SectionTypeCode::RUNTIME_REQUIREMENTS);
+}
+
+/**
  * @brief Builds a section tag (reserved bytes included) for the specified section.
  * @details The tag alone is the value of the section type. The first two bytes of the reserved bytes array are used to
  * store the section ID. The last two remain unused.
@@ -124,31 +134,36 @@ void parse_section(
 
 namespace intel_npu::hsm {
 
-ReadResult read_from(
+RuntimeRequirementsReadResult read_runtime_requirements(
     ov::runtime::hsm::Reader& base_reader,
     const std::unordered_map<SectionType, ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>>>& section_readers,
     const std::unordered_map<SectionType, std::shared_ptr<ISectionTypeEvaluator>>& type_evaluators,
     const std::unordered_map<SectionType, std::shared_ptr<ISectionInstanceEvaluator>>& instance_evaluators) {
-    OV_ITT_SCOPED_TASK(itt::domains::NPUPlugin, "hsm::read");
+    OV_ITT_SCOPED_TASK(itt::domains::NPUPlugin, "hsm::read_runtime_requirements");
     const Logger logger("HSMReader", Logger::global().level());
-    logger.debug("Parsing the HSM container");
+    logger.debug("Parsing the runtime requirements of the HSM container");
 
-    std::optional<RuntimeRequirements> runtime_requirements;
-    std::optional<RuntimeRequirementsEvaluationResult> runtime_requirements_evaluation_result;
+    RuntimeRequirementsReadResult result;
+    for (const ov::runtime::hsm::ManifestEntry& manifest_entry : base_reader.entries()) {
+        if (is_listed_section(manifest_entry)) {
+            result.listed_section_ids.insert(tag_reserved_bytes_to_section_id(manifest_entry.tag_reserved));
+        }
+    }
+
     const size_t n_runtime_requirements =
         base_reader.count(ov::runtime::hsm::npu_device_id, RUNTIME_REQUIREMENTS_TAG.id());
     OPENVINO_ASSERT(n_runtime_requirements < 2, "Found more than one runtime requirements section");
 
     if (n_runtime_requirements) {
-        const auto result = parse_and_evaluate_runtime_requirements(base_reader,
-                                                                    section_readers,
-                                                                    type_evaluators,
-                                                                    instance_evaluators,
-                                                                    logger);
+        auto parsed = parse_and_evaluate_runtime_requirements(base_reader,
+                                                              section_readers,
+                                                              type_evaluators,
+                                                              instance_evaluators,
+                                                              logger);
 
-        if (result.has_value()) {
-            runtime_requirements = result->first;
-            runtime_requirements_evaluation_result = result->second;
+        if (parsed.has_value()) {
+            result.runtime_requirements = std::move(parsed->first);
+            result.evaluation_result = std::move(parsed->second);
         }
     } else {
         logger.warning(
@@ -156,19 +171,34 @@ ReadResult read_from(
             "compatibility checks");
     }
 
+    return result;
+}
+
+HSMSectionsRegistry read_sections(
+    ov::runtime::hsm::Reader& base_reader,
+    const std::unordered_map<SectionType, ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>>>& section_readers,
+    const std::optional<RuntimeRequirementsEvaluationResult>& runtime_requirements_evaluation_result,
+    const std::unordered_set<SectionID>& skipped_section_ids) {
+    OV_ITT_SCOPED_TASK(itt::domains::NPUPlugin, "hsm::read_sections");
+    const Logger logger("HSMReader", Logger::global().level());
+    logger.debug("Parsing the sections of the HSM container");
+
     HSMSectionsRegistry registry;
 
     for (const ov::runtime::hsm::ManifestEntry& manifest_entry : base_reader.entries()) {
-        if (!(manifest_entry.device == ov::runtime::hsm::npu_device_id ||
-              manifest_entry.device == ov::runtime::hsm::any_device_id) ||
-            manifest_entry.tag.id() == static_cast<uint32_t>(SectionTypeCode::RUNTIME_REQUIREMENTS)) {
-            // Only common or NPU specific sections are supported. The runtime requirements were already parsed.
+        if (!is_listed_section(manifest_entry)) {
+            // Only common or NPU specific sections are supported. The runtime requirements are parsed separately.
             continue;
         }
 
         const SectionType section_type(static_cast<SectionTypeCode>(manifest_entry.tag.id()));
         const SectionID section_id(tag_reserved_bytes_to_section_id(manifest_entry.tag_reserved));
         const std::string debug_name = section_type_and_id_to_string(section_type, section_id);
+
+        if (skipped_section_ids.contains(section_id)) {
+            logger.debug("The parsing of section %s has been skipped, as requested by the caller", debug_name.data());
+            continue;
+        }
 
         logger.debug("Parsing the section %s", debug_name.data());
 
@@ -270,7 +300,22 @@ ReadResult read_from(
         }
     }
 
-    return {std::move(registry), std::move(runtime_requirements), std::move(runtime_requirements_evaluation_result)};
+    return registry;
+}
+
+ReadResult read_from(
+    ov::runtime::hsm::Reader& base_reader,
+    const std::unordered_map<SectionType, ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>>>& section_readers,
+    const std::unordered_map<SectionType, std::shared_ptr<ISectionTypeEvaluator>>& type_evaluators,
+    const std::unordered_map<SectionType, std::shared_ptr<ISectionInstanceEvaluator>>& instance_evaluators) {
+    OV_ITT_SCOPED_TASK(itt::domains::NPUPlugin, "hsm::read");
+
+    RuntimeRequirementsReadResult runtime_requirements =
+        read_runtime_requirements(base_reader, section_readers, type_evaluators, instance_evaluators);
+    HSMSectionsRegistry registry = read_sections(base_reader, section_readers, runtime_requirements.evaluation_result);
+    return {std::move(registry),
+            std::move(runtime_requirements.runtime_requirements),
+            std::move(runtime_requirements.evaluation_result)};
 }
 
 void write_to(std::ostream& stream, const HSMSectionsRegistry& hsm_sections_registry) {

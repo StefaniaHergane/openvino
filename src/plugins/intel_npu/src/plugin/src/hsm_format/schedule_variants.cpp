@@ -206,7 +206,7 @@ std::vector<ScheduleVariant> find_schedule_variants(const CRE& cre) {
 
 std::optional<size_t> pick_schedule_variant(const std::vector<ScheduleVariant>& variants,
                                             const RuntimeRequirementsEvaluationResult& evaluation_result,
-                                            const HSMSectionsRegistry& registry) {
+                                            const std::unordered_set<SectionID>& listed_section_ids) {
     const auto evaluation_of = [&evaluation_result](const SectionID& id) -> std::optional<ov::CompatibilityCheck> {
         const auto it = evaluation_result.instance_evaluations.find(id);
         return it != evaluation_result.instance_evaluations.end() ? std::make_optional(it->second) : std::nullopt;
@@ -215,7 +215,7 @@ std::optional<size_t> pick_schedule_variant(const std::vector<ScheduleVariant>& 
     for (size_t index = 0; index < variants.size(); ++index) {
         const SectionID& main_schedule_id = variants.at(index).main_schedule_id;
         if (evaluation_of(main_schedule_id) == ov::CompatibilityCheck::SUPPORTED &&
-            registry.retrieve_section(main_schedule_id) != nullptr) {
+            listed_section_ids.contains(main_schedule_id)) {
             return index;
         }
     }
@@ -223,7 +223,7 @@ std::optional<size_t> pick_schedule_variant(const std::vector<ScheduleVariant>& 
     for (size_t index = 0; index < variants.size(); ++index) {
         const SectionID& main_schedule_id = variants.at(index).main_schedule_id;
         if (evaluation_of(main_schedule_id) != ov::CompatibilityCheck::UNSUPPORTED &&
-            registry.retrieve_section(main_schedule_id) != nullptr) {
+            listed_section_ids.contains(main_schedule_id)) {
             return index;
         }
     }
@@ -231,38 +231,56 @@ std::optional<size_t> pick_schedule_variant(const std::vector<ScheduleVariant>& 
     return std::nullopt;
 }
 
-void keep_schedule_variant(HSMSectionsRegistry& registry,
-                           const std::vector<ScheduleVariant>& variants,
-                           const size_t kept_variant_index) {
+std::unordered_set<SectionID> get_sections_of_other_schedule_variants(const std::vector<ScheduleVariant>& variants,
+                                                                      const size_t kept_variant_index) {
+    OPENVINO_ASSERT(kept_variant_index < variants.size(), "Invalid schedule variant index");
+
+    std::unordered_set<SectionID> section_ids;
+    for (size_t index = 0; index < variants.size(); ++index) {
+        if (index == kept_variant_index) {
+            continue;
+        }
+
+        const ScheduleVariant& variant = variants.at(index);
+        section_ids.insert(variant.main_schedule_id);
+        if (variant.init_schedules_id.has_value()) {
+            section_ids.insert(variant.init_schedules_id.value());
+        }
+    }
+
+    // Never skip a section of the kept variant, even if another variant names it as well
+    const ScheduleVariant& kept_variant = variants.at(kept_variant_index);
+    section_ids.erase(kept_variant.main_schedule_id);
+    if (kept_variant.init_schedules_id.has_value()) {
+        section_ids.erase(kept_variant.init_schedules_id.value());
+    }
+
+    return section_ids;
+}
+
+void verify_schedule_variant(const HSMSectionsRegistry& registry,
+                             const std::vector<ScheduleVariant>& variants,
+                             const size_t kept_variant_index) {
     OPENVINO_ASSERT(kept_variant_index < variants.size(), "Invalid schedule variant index");
 
     const ScheduleVariant& kept_variant = variants.at(kept_variant_index);
     OPENVINO_ASSERT(registry.retrieve_section(kept_variant.main_schedule_id) != nullptr,
                     "The section ",
                     section_type_and_id_to_string(SectionTypeCode::ELF_MAIN_SCHEDULE, kept_variant.main_schedule_id),
-                    " of the picked schedule variant is missing");
+                    " of the picked schedule variant is missing or could not be parsed");
     if (kept_variant.init_schedules_id.has_value()) {
         OPENVINO_ASSERT(
             registry.retrieve_section(kept_variant.init_schedules_id.value()) != nullptr,
             "The section ",
             section_type_and_id_to_string(SectionTypeCode::ELF_INIT_SCHEDULES, kept_variant.init_schedules_id.value()),
-            " of the picked schedule variant is missing");
+            " of the picked schedule variant is missing or could not be parsed");
     }
 
-    for (size_t index = 0; index < variants.size(); ++index) {
-        if (index == kept_variant_index) {
-            continue;
-        }
-
-        // The sections of unsupported variants have not been parsed in the first place
-        const ScheduleVariant& variant = variants.at(index);
-        if (registry.retrieve_section(variant.main_schedule_id) != nullptr) {
-            registry.remove_section(variant.main_schedule_id);
-        }
-        if (variant.init_schedules_id.has_value() &&
-            registry.retrieve_section(variant.init_schedules_id.value()) != nullptr) {
-            registry.remove_section(variant.init_schedules_id.value());
-        }
+    for (const SectionID& id : get_sections_of_other_schedule_variants(variants, kept_variant_index)) {
+        OPENVINO_ASSERT(registry.retrieve_section(id) == nullptr,
+                        "The section ",
+                        id.get_value(),
+                        " belongs to a schedule variant that has not been picked");
     }
 }
 

@@ -334,6 +334,82 @@ TEST_P(HSMReadWriteTest, RuntimeRequirementsNotPartOfRegistry) {
 }
 
 /**
+ * @brief Reading the runtime requirements should decode no other section, but list them.
+ */
+TEST_P(HSMReadWriteTest, ReadRuntimeRequirementsOnly) {
+    hsm::write_to(stream, sections_registry);
+
+    const auto failing_reader = [](const ov::runtime::hsm::Section&) -> std::optional<std::shared_ptr<ISection>> {
+        OPENVINO_NOT_IMPLEMENTED;
+    };
+    section_readers[SectionTypeCode::BATCH_SIZE] = failing_reader;
+    section_readers[SectionTypeCode::COMPILER_VERSION] = failing_reader;
+
+    ov::runtime::hsm::Reader base_reader = create_base_reader(stream, use_tensor_source);
+    hsm::RuntimeRequirementsReadResult result;
+    OV_ASSERT_NO_THROW(result = hsm::read_runtime_requirements(base_reader,
+                                                               section_readers,
+                                                               type_evaluators,
+                                                               instance_evaluators));
+    ASSERT_TRUE(result.runtime_requirements.has_value());
+    ASSERT_TRUE(result.evaluation_result.has_value());
+    const std::unordered_set<SectionID> expected_ids{SectionID(0), SectionID(1), SectionID(2)};
+    ASSERT_EQ(result.listed_section_ids, expected_ids);
+}
+
+/**
+ * @brief The sections the caller asks to skip should not be decoded, nor placed in the registry.
+ */
+TEST_P(HSMReadWriteTest, ReadSectionsSkipsRequestedSections) {
+    hsm::write_to(stream, sections_registry);
+
+    ov::runtime::hsm::Reader base_reader = create_base_reader(stream, use_tensor_source);
+    const hsm::RuntimeRequirementsReadResult runtime_requirements =
+        hsm::read_runtime_requirements(base_reader, section_readers, type_evaluators, instance_evaluators);
+
+    section_readers[SectionTypeCode::BATCH_SIZE] =
+        [](const ov::runtime::hsm::Section&) -> std::optional<std::shared_ptr<ISection>> {
+        OPENVINO_NOT_IMPLEMENTED;
+    };
+    HSMSectionsRegistry registry;
+    OV_ASSERT_NO_THROW(registry = hsm::read_sections(base_reader,
+                                                     section_readers,
+                                                     runtime_requirements.evaluation_result,
+                                                     {SectionID(0), SectionID(2)}));
+    ASSERT_FALSE(registry.has_section_of_type(SectionTypeCode::BATCH_SIZE));
+    ASSERT_TRUE(registry.has_section_of_type(SectionTypeCode::COMPILER_VERSION));
+}
+
+/**
+ * @brief A section evaluated as supported is mandatory, unless the caller asks to skip it.
+ */
+TEST_P(HSMReadWriteTest, ReadSectionsSkipsMandatorySection) {
+    section_readers.erase(SectionTypeCode::IO_LAYOUTS);
+    sections_registry.register_section(
+        std::make_shared<MockSection>(std::vector<std::shared_ptr<CREToken>>{IO_LAYOUTS_PTR, ID_3_PTR},
+                                      std::string(STRING_THAT_EVALUATES_TO_SUPPORTED)));
+    hsm::write_to(stream, sections_registry);
+
+    ov::runtime::hsm::Reader base_reader = create_base_reader(stream, use_tensor_source);
+    const hsm::RuntimeRequirementsReadResult runtime_requirements =
+        hsm::read_runtime_requirements(base_reader, section_readers, type_evaluators, instance_evaluators);
+    ASSERT_EQ(runtime_requirements.evaluation_result->instance_evaluations.at(SectionID(3)),
+              ov::CompatibilityCheck::SUPPORTED);
+
+    OV_EXPECT_THROW_HAS_SUBSTRING(
+        hsm::read_sections(base_reader, section_readers, runtime_requirements.evaluation_result),
+        ov::Exception,
+        "No section reader found for mandatory section");
+
+    HSMSectionsRegistry registry;
+    OV_ASSERT_NO_THROW(registry = hsm::read_sections(base_reader,
+                                                     section_readers,
+                                                     runtime_requirements.evaluation_result,
+                                                     {SectionID(3)}));
+    ASSERT_FALSE(registry.has_section_of_type(SectionTypeCode::IO_LAYOUTS));
+}
+
+/**
  * @brief Section instances that evaluate to "unsupported" during CRE evaluation should be skipped during parsing.
  */
 TEST_P(HSMReadWriteTest, UnsupportedSectionInstanceSkipped) {

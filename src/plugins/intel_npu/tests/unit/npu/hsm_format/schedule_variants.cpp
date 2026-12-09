@@ -49,6 +49,20 @@ HSMSectionsRegistry create_registry(const std::vector<ScheduleVariant>& variants
     return registry;
 }
 
+/**
+ * @brief The IDs of the sections of the given variants, the way the manifest of a blob would list them.
+ */
+std::unordered_set<SectionID> list_sections(const std::vector<ScheduleVariant>& variants) {
+    std::unordered_set<SectionID> section_ids;
+    for (const ScheduleVariant& variant : variants) {
+        section_ids.insert(variant.main_schedule_id);
+        if (variant.init_schedules_id.has_value()) {
+            section_ids.insert(variant.init_schedules_id.value());
+        }
+    }
+    return section_ids;
+}
+
 RuntimeRequirementsEvaluationResult create_evaluation_result(
     const std::unordered_map<SectionID, ov::CompatibilityCheck>& instance_evaluations) {
     return {ov::CompatibilityCheck::SUPPORTED, {}, instance_evaluations};
@@ -137,12 +151,12 @@ TEST_F(ScheduleVariantsTest, CollectVariantsInOrderOfRegistration) {
 
 TEST_F(ScheduleVariantsTest, PickTheFirstSupportedVariant) {
     const std::vector<ScheduleVariant> variants{WEIGHTLESS_VARIANT_A, WEIGHTLESS_VARIANT_B};
-    const HSMSectionsRegistry registry = create_registry(variants);
+    const std::unordered_set<SectionID> listed_section_ids = list_sections(variants);
 
     ASSERT_EQ(pick_schedule_variant(variants,
                                     create_evaluation_result({{WEIGHTLESS_VARIANT_A.main_schedule_id,
                                                                ov::CompatibilityCheck::SUPPORTED}}),
-                                    registry),
+                                    listed_section_ids),
               size_t{0});
     ASSERT_EQ(
         pick_schedule_variant(
@@ -150,7 +164,7 @@ TEST_F(ScheduleVariantsTest, PickTheFirstSupportedVariant) {
             create_evaluation_result(
                 {{WEIGHTLESS_VARIANT_A.main_schedule_id, ov::CompatibilityCheck::UNSUPPORTED},
                  {WEIGHTLESS_VARIANT_B.main_schedule_id, ov::CompatibilityCheck::SUPPORTED}}),
-            registry),
+            listed_section_ids),
         size_t{1});
 }
 
@@ -159,7 +173,7 @@ TEST_F(ScheduleVariantsTest, PickTheFirstSupportedVariant) {
  */
 TEST_F(ScheduleVariantsTest, PickSupportedVariantOverUndeterminedOne) {
     const std::vector<ScheduleVariant> variants{WEIGHTLESS_VARIANT_A, WEIGHTLESS_VARIANT_B};
-    const HSMSectionsRegistry registry = create_registry(variants);
+    const std::unordered_set<SectionID> listed_section_ids = list_sections(variants);
 
     ASSERT_EQ(
         pick_schedule_variant(
@@ -167,13 +181,13 @@ TEST_F(ScheduleVariantsTest, PickSupportedVariantOverUndeterminedOne) {
             create_evaluation_result(
                 {{WEIGHTLESS_VARIANT_A.main_schedule_id, ov::CompatibilityCheck::NOT_APPLICABLE},
                  {WEIGHTLESS_VARIANT_B.main_schedule_id, ov::CompatibilityCheck::SUPPORTED}}),
-            registry),
+            listed_section_ids),
         size_t{1});
 }
 
 TEST_F(ScheduleVariantsTest, PickTheFirstUndeterminedVariant) {
     const std::vector<ScheduleVariant> variants{WEIGHTLESS_VARIANT_A, WEIGHTLESS_VARIANT_B};
-    const HSMSectionsRegistry registry = create_registry(variants);
+    const std::unordered_set<SectionID> listed_section_ids = list_sections(variants);
 
     ASSERT_EQ(
         pick_schedule_variant(
@@ -181,9 +195,9 @@ TEST_F(ScheduleVariantsTest, PickTheFirstUndeterminedVariant) {
             create_evaluation_result(
                 {{WEIGHTLESS_VARIANT_A.main_schedule_id, ov::CompatibilityCheck::UNSUPPORTED},
                  {WEIGHTLESS_VARIANT_B.main_schedule_id, ov::CompatibilityCheck::NOT_APPLICABLE}}),
-            registry),
+            listed_section_ids),
         size_t{1});
-    ASSERT_EQ(pick_schedule_variant(variants, create_evaluation_result({}), registry), size_t{0});
+    ASSERT_EQ(pick_schedule_variant(variants, create_evaluation_result({}), listed_section_ids), size_t{0});
 }
 
 TEST_F(ScheduleVariantsTest, PickNoVariant) {
@@ -194,15 +208,29 @@ TEST_F(ScheduleVariantsTest, PickNoVariant) {
                                        create_evaluation_result(
                                            {{WEIGHTLESS_VARIANT_A.main_schedule_id, ov::CompatibilityCheck::UNSUPPORTED},
                                             {WEIGHTLESS_VARIANT_B.main_schedule_id, ov::CompatibilityCheck::UNSUPPORTED}}),
-                                       create_registry(variants))
+                                       list_sections(variants))
                      .has_value());
 
-    // Supported, but not parsed
+    // Supported, but not listed by the blob
     ASSERT_FALSE(pick_schedule_variant(variants,
                                        create_evaluation_result({{WEIGHTLESS_VARIANT_A.main_schedule_id,
                                                                   ov::CompatibilityCheck::SUPPORTED}}),
-                                       HSMSectionsRegistry())
+                                       list_sections({}))
                      .has_value());
+}
+
+/**
+ * @brief A supported variant whose main schedule is not listed by the blob cannot be picked. The next variant that is
+ * listed and has not been evaluated as unsupported is picked instead.
+ */
+TEST_F(ScheduleVariantsTest, PickListedVariantOverSupportedUnlistedOne) {
+    const std::vector<ScheduleVariant> variants{WEIGHTLESS_VARIANT_A, WEIGHTLESS_VARIANT_B};
+
+    ASSERT_EQ(pick_schedule_variant(variants,
+                                    create_evaluation_result({{WEIGHTLESS_VARIANT_A.main_schedule_id,
+                                                               ov::CompatibilityCheck::SUPPORTED}}),
+                                    list_sections({WEIGHTLESS_VARIANT_B})),
+              size_t{1});
 }
 
 /**
@@ -234,40 +262,63 @@ TEST_F(ScheduleVariantsTest, EvaluateAndPickVariant) {
     ASSERT_FALSE(evaluation_result.instance_evaluations.contains(variant_c.main_schedule_id));
 
     ASSERT_EQ(find_schedule_variants(runtime_requirements.get_cre()), variants);
-    ASSERT_EQ(pick_schedule_variant(variants, evaluation_result, create_registry(variants)), size_t{1});
+    ASSERT_EQ(pick_schedule_variant(variants, evaluation_result, list_sections(variants)), size_t{1});
 }
 
-TEST_F(ScheduleVariantsTest, KeepVariant) {
-    const std::vector<ScheduleVariant> variants{WEIGHTLESS_VARIANT_A, WEIGHTLESS_VARIANT_B};
-    HSMSectionsRegistry registry = create_registry(variants);
-    registry.register_section(std::make_shared<MockSection>());
+TEST_F(ScheduleVariantsTest, SectionsOfOtherVariants) {
+    const ScheduleVariant variant_c{SectionID(5), SectionID(4)};
+    const std::vector<ScheduleVariant> variants{WEIGHTLESS_VARIANT_A, WEIGHTLESS_VARIANT_B, variant_c};
 
-    keep_schedule_variant(registry, variants, 1);
+    const std::unordered_set<SectionID> expected{WEIGHTLESS_VARIANT_A.main_schedule_id,
+                                                 WEIGHTLESS_VARIANT_A.init_schedules_id.value(),
+                                                 variant_c.main_schedule_id,
+                                                 variant_c.init_schedules_id.value()};
+    ASSERT_EQ(get_sections_of_other_schedule_variants(variants, 1), expected);
 
-    ASSERT_EQ(registry.retrieve_section(WEIGHTLESS_VARIANT_A.main_schedule_id), nullptr);
-    ASSERT_EQ(registry.retrieve_section(WEIGHTLESS_VARIANT_A.init_schedules_id.value()), nullptr);
-    ASSERT_NE(registry.retrieve_section(WEIGHTLESS_VARIANT_B.main_schedule_id), nullptr);
-    ASSERT_NE(registry.retrieve_section(WEIGHTLESS_VARIANT_B.init_schedules_id.value()), nullptr);
-    ASSERT_EQ(registry.count_sections_of_type(SectionTypeCode::ELF_MAIN_SCHEDULE), 1);
-    ASSERT_EQ(registry.count_sections_of_type(SectionTypeCode::ELF_INIT_SCHEDULES), 1);
-    ASSERT_EQ(registry.get_write_queue().size(), 3);
+    const std::vector<ScheduleVariant> weightful_variants{WEIGHTFUL_VARIANT_A, WEIGHTFUL_VARIANT_B};
+    ASSERT_EQ(get_sections_of_other_schedule_variants(weightful_variants, 0),
+              std::unordered_set<SectionID>{WEIGHTFUL_VARIANT_B.main_schedule_id});
+
+    OV_EXPECT_THROW(get_sections_of_other_schedule_variants(variants, 3), ov::Exception, _);
 }
 
 /**
- * @brief The sections of unsupported variants are not parsed. Keeping another variant should not fail because of them.
+ * @brief A section named by the kept variant is never skipped, even if another variant names it as well.
  */
-TEST_F(ScheduleVariantsTest, KeepVariantWhenOthersWereNotParsed) {
-    const std::vector<ScheduleVariant> variants{WEIGHTLESS_VARIANT_A, WEIGHTLESS_VARIANT_B};
-    HSMSectionsRegistry registry = create_registry({WEIGHTLESS_VARIANT_B});
+TEST_F(ScheduleVariantsTest, SectionsOfOtherVariantsSharingInitSchedules) {
+    const ScheduleVariant variant_sharing_init{SectionID(3), WEIGHTLESS_VARIANT_A.init_schedules_id};
+    const std::vector<ScheduleVariant> variants{WEIGHTLESS_VARIANT_A, variant_sharing_init};
 
-    OV_ASSERT_NO_THROW(keep_schedule_variant(registry, variants, 1));
-    ASSERT_EQ(registry.get_write_queue().size(), 2);
+    ASSERT_EQ(get_sections_of_other_schedule_variants(variants, 0),
+              std::unordered_set<SectionID>{variant_sharing_init.main_schedule_id});
 }
 
-TEST_F(ScheduleVariantsTest, KeepMissingVariant) {
+TEST_F(ScheduleVariantsTest, VerifyVariant) {
     const std::vector<ScheduleVariant> variants{WEIGHTLESS_VARIANT_A, WEIGHTLESS_VARIANT_B};
-    HSMSectionsRegistry registry = create_registry({WEIGHTLESS_VARIANT_A});
+    HSMSectionsRegistry registry = create_registry({WEIGHTLESS_VARIANT_B});
+    registry.register_section(std::make_shared<MockSection>());
 
-    OV_EXPECT_THROW(keep_schedule_variant(registry, variants, 1), ov::Exception, _);
-    OV_EXPECT_THROW(keep_schedule_variant(registry, variants, 2), ov::Exception, _);
+    OV_ASSERT_NO_THROW(verify_schedule_variant(registry, variants, 1));
+}
+
+TEST_F(ScheduleVariantsTest, VerifyMissingVariant) {
+    const std::vector<ScheduleVariant> variants{WEIGHTLESS_VARIANT_A, WEIGHTLESS_VARIANT_B};
+
+    // The main schedule could not be decoded
+    OV_EXPECT_THROW(verify_schedule_variant(create_registry({}), variants, 1), ov::Exception, _);
+
+    // The init schedules could not be decoded
+    HSMSectionsRegistry registry;
+    registry.register_section(create_main_schedule_section(), WEIGHTLESS_VARIANT_B.main_schedule_id);
+    OV_EXPECT_THROW(verify_schedule_variant(registry, variants, 1), ov::Exception, _);
+
+    OV_EXPECT_THROW(verify_schedule_variant(create_registry(variants), variants, 2), ov::Exception, _);
+}
+
+/**
+ * @brief The sections of the variants that are not picked should not have been parsed.
+ */
+TEST_F(ScheduleVariantsTest, VerifyVariantAlongsideOtherVariant) {
+    const std::vector<ScheduleVariant> variants{WEIGHTLESS_VARIANT_A, WEIGHTLESS_VARIANT_B};
+    OV_EXPECT_THROW(verify_schedule_variant(create_registry(variants), variants, 1), ov::Exception, _);
 }

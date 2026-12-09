@@ -7,6 +7,7 @@
 #include <memory>
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "hsm_format/cre.hpp"
@@ -73,27 +74,36 @@ std::vector<std::shared_ptr<CREToken>> build_schedule_variants_subexpression(
 std::vector<ScheduleVariant> find_schedule_variants(const CRE& cre);
 
 /**
- * @brief Picks the schedule variant to import among the ones found within a parsed compiled model.
+ * @brief Picks the schedule variant to import among the ones found within a compiled model, before its schedules are
+ * decoded.
  * @details The preferred variant whose main schedule has been evaluated as supported is picked. If none has (e.g. the
  * driver and the compiler cannot evaluate the requirements of the schedules), the preferred variant whose main
- * schedule has been parsed and has not been evaluated as unsupported is picked instead.
+ * schedule has not been evaluated as unsupported is picked instead. Only variants whose main schedule is listed by the
+ * compiled model can be picked.
  * @param variants The variants of the compiled model, in order of preference.
  * @param evaluation_result The evaluation of the runtime requirements of the compiled model.
- * @param registry The sections parsed from the compiled model. Unsupported sections are not parsed.
+ * @param listed_section_ids The IDs of the sections listed by the compiled model.
  * @return The index of the variant to import, or std::nullopt if none can be imported.
  */
 std::optional<size_t> pick_schedule_variant(const std::vector<ScheduleVariant>& variants,
                                             const RuntimeRequirementsEvaluationResult& evaluation_result,
-                                            const HSMSectionsRegistry& registry);
+                                            const std::unordered_set<SectionID>& listed_section_ids);
 
 /**
- * @brief Removes the sections of all schedule variants but the given one from the registry.
- * @details The compiled model then holds a single variant of its schedules, the way it would have been compiled for
- * the device it is imported on.
- * @throws ov::Exception if a section of the kept variant is missing from the registry.
+ * @brief The IDs of the sections of all schedule variants but the given one.
+ * @details Meant to be skipped while parsing the compiled model, which then holds a single variant of its schedules,
+ * the way it would have been compiled for the device it is imported on.
  */
-void keep_schedule_variant(HSMSectionsRegistry& registry,
-                           const std::vector<ScheduleVariant>& variants,
-                           const size_t kept_variant_index);
+std::unordered_set<SectionID> get_sections_of_other_schedule_variants(const std::vector<ScheduleVariant>& variants,
+                                                                      const size_t kept_variant_index);
+
+/**
+ * @brief Checks that the registry holds the sections of the given schedule variant, and of no other one.
+ * @throws ov::Exception if a section of the kept variant is missing (e.g. it could not be decoded), or if a section of
+ * another variant is present.
+ */
+void verify_schedule_variant(const HSMSectionsRegistry& registry,
+                             const std::vector<ScheduleVariant>& variants,
+                             const size_t kept_variant_index);
 
 }  // namespace intel_npu
