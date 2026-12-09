@@ -225,14 +225,11 @@ TEST_F(ScheduleVariantsTest, EvaluateAndPickVariant) {
          {SectionID(3), main_schedule_type},
          {SectionID(4), init_schedules_type},
          {SectionID(5), main_schedule_type}});
-    ASSERT_FALSE(runtime_requirements.get_evaluation_result().has_value());
 
     const RuntimeRequirementsEvaluationResult evaluation_result = runtime_requirements.check_compatibility(
         {},
         {{SectionTypeCode::ELF_MAIN_SCHEDULE, std::make_shared<MockInstanceEvaluator>()}});
     ASSERT_EQ(evaluation_result.final_result, ov::CompatibilityCheck::SUPPORTED);
-    ASSERT_TRUE(runtime_requirements.get_evaluation_result().has_value());
-    ASSERT_EQ(runtime_requirements.get_evaluation_result()->instance_evaluations, evaluation_result.instance_evaluations);
     // The last variant is not evaluated
     ASSERT_FALSE(evaluation_result.instance_evaluations.contains(variant_c.main_schedule_id));
 

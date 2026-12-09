@@ -4,8 +4,6 @@
 
 #pragma once
 
-#include <optional>
-
 #include "hsm_format/cre.hpp"
 #include "hsm_format/isection.hpp"
 #include "hsm_format/isection_instance_evaluator.hpp"
@@ -51,20 +49,10 @@ public:
      * Only the section types and instances that were required to be evaluated are returned within the remaining
      * attributes. The section types can only evaluate to true or false, while the instance evaluators can return
      * "supported", "unsupported" or "not applicable".
-     * @note The result is also kept, see @ref get_evaluation_result.
      */
     RuntimeRequirementsEvaluationResult check_compatibility(
         const std::unordered_map<SectionType, std::shared_ptr<ISectionTypeEvaluator>>& type_evaluators,
         const std::unordered_map<SectionType, std::shared_ptr<ISectionInstanceEvaluator>>& instance_evaluators);
-
-    /**
-     * @brief The result of the latest @ref check_compatibility call.
-     * @details Useful to the import path, which needs to know which section instances have been evaluated as
-     * supported - e.g. to pick the schedule variant to import - after the requirements have been evaluated while
-     * parsing the blob.
-     * @return std::nullopt if the runtime requirements have not been evaluated yet.
-     */
-    const std::optional<RuntimeRequirementsEvaluationResult>& get_evaluation_result() const;
 
 private:
     /**
@@ -88,10 +76,6 @@ private:
      */
     CRE m_cre;
     std::unordered_map<SectionID, SectionType> m_section_id_to_type;
-    /**
-     * @brief The result of the latest evaluation, if any.
-     */
-    std::optional<RuntimeRequirementsEvaluationResult> m_evaluation_result;
 
     Logger m_logger;
 };

@@ -478,8 +478,10 @@ public:
                                const Config& config)
         : IBlobFormatImporter(original_model, backend, config, Logger("HSMFormatImporter", config.get<LOG_LEVEL>())),
           m_tensor_source(tensor_source) {
-        std::tie(m_hsm_sections_registry, m_runtime_requirements) =
+        hsm::ReadResult read_result =
             hsm::read_from(base_reader, get_section_readers(), {}, create_instance_evaluators(option_helper));
+        m_hsm_sections_registry = std::move(read_result.registry);
+        m_runtime_requirements = std::move(read_result.runtime_requirements);
 
         if (!m_runtime_requirements.has_value()) {
             // This runtime requirements object contains more than the compiler requirements. But we need it only for
@@ -489,7 +491,7 @@ public:
                 "requirements will be provided upon querying the compiled model property or exporting the model");
         }
 
-        select_schedule_variant();
+        select_schedule_variant(read_result.evaluation_result);
         verify_valid_sections();
     }
 
@@ -558,9 +560,11 @@ private:
      * supported while parsing the blob is imported, see @ref pick_schedule_variant. Afterwards, the compiled model
      * looks the same as if it had been compiled for the device it is imported on: exporting it again writes the
      * picked variant only.
+     * @param evaluation_result The evaluation of the runtime requirements performed while parsing the blob, see @ref
+     * hsm::ReadResult.
      * @throws ov::Exception if none of the variants can be imported.
      */
-    void select_schedule_variant() {
+    void select_schedule_variant(const std::optional<RuntimeRequirementsEvaluationResult>& evaluation_result) {
         if (!m_runtime_requirements.has_value()) {
             // Without the CRE, the variants cannot be told apart. Several schedules are rejected later on.
             return;
@@ -571,17 +575,19 @@ private:
             return;
         }
 
-        const std::optional<RuntimeRequirementsEvaluationResult>& evaluation_result =
-            m_runtime_requirements->get_evaluation_result();
-        OPENVINO_ASSERT(evaluation_result.has_value(), "The runtime requirements of the compiled model were not evaluated");
+        OPENVINO_ASSERT(evaluation_result.has_value(),
+                        "The runtime requirements of the compiled model were not evaluated");
 
-        const std::optional<size_t> picked = pick_schedule_variant(variants, *evaluation_result, m_hsm_sections_registry);
+        const std::optional<size_t> picked =
+            pick_schedule_variant(variants, *evaluation_result, m_hsm_sections_registry);
         OPENVINO_ASSERT(picked.has_value(),
                         "None of the ",
                         variants.size(),
                         " schedule variants of the compiled model can be imported");
 
         const SectionID& main_schedule_id = variants.at(*picked).main_schedule_id;
+        const std::string main_schedule_name =
+            section_type_and_id_to_string(SectionTypeCode::ELF_MAIN_SCHEDULE, main_schedule_id);
         const std::map<SectionID, std::string> sections_requirements =
             m_runtime_requirements->get_sections_requirements();
         const std::string requirements =
@@ -592,14 +598,14 @@ private:
             m_logger.info("Importing schedule variant %zu/%zu, the preferred one supported by the device: %s %s",
                           *picked + 1,
                           variants.size(),
-                          section_type_and_id_to_string(SectionTypeCode::ELF_MAIN_SCHEDULE, main_schedule_id).c_str(),
+                          main_schedule_name.c_str(),
                           requirements.c_str());
         } else {
             m_logger.warning("Could not determine which schedule variant the device supports. Importing schedule "
                              "variant %zu/%zu, the preferred one: %s %s",
                              *picked + 1,
                              variants.size(),
-                             section_type_and_id_to_string(SectionTypeCode::ELF_MAIN_SCHEDULE, main_schedule_id).c_str(),
+                             main_schedule_name.c_str(),
                              requirements.c_str());
         }
 
